@@ -169,10 +169,23 @@ export async function runScout({
         continue; // non-JSON data line — skip
       }
       if (event === null || typeof event !== "object" || event.event !== "message") continue;
-      if (typeof event.message !== "string") continue;
+      let rawPayload = typeof event.message === "string" ? event.message : "";
+      if (event.attachment && typeof event.attachment.url === "string" && event.attachment.url.length > 0) {
+        const attUrl = new URL(event.attachment.url);
+        const baseOrigin = new URL(base).origin;
+        if (attUrl.origin !== baseOrigin) {
+          throw new Error(`Refusing to fetch ntfy attachment from unexpected origin: ${attUrl.origin}`);
+        }
+        const attResponse = await fetch(attUrl, { signal: controller.signal });
+        if (!attResponse.ok) {
+          throw new Error(`Could not fetch ntfy attachment (HTTP ${attResponse.status})`);
+        }
+        rawPayload = await attResponse.text();
+      }
+      if (rawPayload.length === 0) continue;
       let reply;
       try {
-        reply = JSON.parse(event.message);
+        reply = JSON.parse(rawPayload);
       } catch {
         continue; // routine sent a non-JSON message — keep waiting
       }
