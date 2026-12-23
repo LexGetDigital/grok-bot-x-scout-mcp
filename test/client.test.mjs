@@ -221,3 +221,116 @@ test("invalid replies are rejected with clear errors", async (t) => {
     /missing a string `answer` field/i,
   );
 });
+
+test("ntfy attachment reply (>4KB) is fetched from same origin and decrypted", async (t) => {
+  let sseRes = null;
+  let storedAttachment = "";
+  const attServer = http.createServer((req, res) => {
+    const url = new URL(req.url, "http://127.0.0.1");
+    if (req.method === "GET" && url.pathname.endsWith("/sse")) {
+      res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
+      res.write(": open\n\n");
+      sseRes = res;
+      return;
+    }
+    if (req.method === "GET" && url.pathname === "/file/big-report.json") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(storedAttachment);
+      return;
+    }
+    if (req.method === "POST" && url.pathname === "/webhook") {
+      let raw = "";
+      req.on("data", (c) => (raw += c));
+      req.on("end", () => {
+        const body = JSON.parse(raw);
+        const bigAnswer = "M2 Ultra roundup: " + "A".repeat(5000);
+        storedAttachment = JSON.stringify(
+          encryptEnvelope(
+            {
+              answer: bigAnswer,
+              citations: [{ title: "Release", url: "https://example.com/r1" }],
+              query: "default",
+              completed_at: "2026-12-23T19:30:00Z",
+            },
+            body.reply_key_b64,
+          ),
+        );
+        res.writeHead(200);
+        res.end("{}");
+        const origin = new URL(body.reply_url).origin;
+        const frame = `event: message\ndata: ${JSON.stringify({
+          event: "message",
+          topic: "x",
+          message: "You received a file: attachment.json",
+          attachment: {
+            name: "attachment.json",
+            type: "application/json",
+            url: `${origin}/file/big-report.json`,
+          },
+        })}\n\n`;
+        setTimeout(() => {
+          if (sseRes && !sseRes.writableEnded) sseRes.write(frame);
+        }, 10);
+      });
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  const base = await listenMock(attServer);
+  t.after(() => closeMock(attServer));
+
+  const res = await runScout({
+    webhookUrl: `${base}/webhook`,
+    webhookKey: MOCK_WEBHOOK_KEY,
+    ntfyBaseUrl: base,
+    timeoutMs: 5_000,
+  });
+  assert.ok(res.answer.startsWith("M2 Ultra roundup: AAAA"));
+  assert.equal(res.answer.length, "M2 Ultra roundup: ".length + 5000);
+  assert.equal(res.citations.length, 1);
+});
+
+test("ntfy attachment URL from a different origin is rejected", async (t) => {
+  let sseRes = null;
+  const evilServer = http.createServer((req, res) => {
+    const url = new URL(req.url, "http://127.0.0.1");
+    if (req.method === "GET" && url.pathname.endsWith("/sse")) {
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      res.write(": open\n\n");
+      sseRes = res;
+      return;
+    }
+    if (req.method === "POST" && url.pathname === "/webhook") {
+      req.resume();
+      req.on("end", () => {
+        res.writeHead(200);
+        res.end("{}");
+        const frame = `event: message\ndata: ${JSON.stringify({
+          event: "message",
+          topic: "x",
+          message: "You received a file: attachment.json",
+          attachment: { url: "https://evil.example.com/payload.json" },
+        })}\n\n`;
+        setTimeout(() => {
+          if (sseRes && !sseRes.writableEnded) sseRes.write(frame);
+        }, 10);
+      });
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  const base = await listenMock(evilServer);
+  t.after(() => closeMock(evilServer));
+
+  await assert.rejects(
+    runScout({
+      webhookUrl: `${base}/webhook`,
+      webhookKey: MOCK_WEBHOOK_KEY,
+      ntfyBaseUrl: base,
+      timeoutMs: 5_000,
+    }),
+    /unexpected origin/i,
+  );
+});
